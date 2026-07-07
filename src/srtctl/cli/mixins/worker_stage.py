@@ -121,6 +121,88 @@ class WorkerStageMixin:
             env_to_set.setdefault("DYN_KVBM_LEADER_ZMQ_PUB_PORT", str(pub_port))
             env_to_set.setdefault("DYN_KVBM_LEADER_ZMQ_ACK_PORT", str(ack_port))
 
+    def build_worker_launch_spec(self, process: "Process", endpoint_processes: list["Process"]) -> dict[str, Any]:
+        """Build the command/env/log metadata for a per-process worker launch."""
+        mode = process.endpoint_mode
+        index = process.endpoint_index
+
+        worker_log = self.runtime.log_dir / f"{process.node}_{mode}_w{index}.out"
+        config_dump = self.runtime.log_dir / f"{process.node}_config.json"
+
+        profiling = self.config.profiling
+        nsys_prefix = None
+        if profiling.is_nsys:
+            nsys_output = f"/logs/profiles/{mode}/{process.node}_{mode}_w{index}_profile_gpu%q{{CUDA_VISIBLE_DEVICES}}"
+            nsys_prefix = profiling.get_nsys_prefix(
+                nsys_output, frontend_type=self.config.frontend.type, backend_type=self.config.backend_type
+            )
+
+        cmd = self.backend.build_worker_command(
+            process=process,
+            endpoint_processes=endpoint_processes,
+            runtime=self.runtime,
+            frontend_type=self.config.frontend.type,
+            nsys_prefix=nsys_prefix,
+            dump_config_path=config_dump,
+        )
+
+        env_to_set = {
+            "HEAD_NODE_IP": self.runtime.head_node_ip,
+            "ETCD_ENDPOINTS": f"http://{self.runtime.nodes.infra}:{ETCD_CLIENT_PORT}",
+            "NATS_SERVER": f"nats://{self.runtime.nodes.infra}:{NATS_PORT}",
+            "DYN_SYSTEM_PORT": str(process.sys_port),
+            "DYN_REQUEST_PLANE": "nats",
+            "DYN_SKIP_SGLANG_LOG_FORMATTING": "1",
+        }
+
+        env_to_set.update(build_otel_env(self.config.observability, mode))
+        env_to_set.setdefault("DYN_LOG", _DEFAULT_WORKER_DYN_LOG)
+
+        node_id = self.runtime.nodes.worker.index(process.node)
+        template_vars = {"node": process.node, "node_id": node_id}
+
+        class SafeDict(dict):
+            def __missing__(self, key: str) -> str:
+                return "{" + key + "}"
+
+        for key, value in self.backend.get_environment_for_mode(mode).items():
+            env_to_set[key] = value.format_map(SafeDict(template_vars))
+
+        for key, value in self.runtime.environment.items():
+            env_to_set[key] = value.format_map(SafeDict(template_vars))
+
+        if profiling.enabled:
+            profile_dir = str(self.runtime.log_dir / "profiles")
+            env_to_set.update(profiling.get_env_vars(mode, profile_dir))
+
+        if len(process.gpu_indices) < self.runtime.gpus_per_node:
+            env_to_set["CUDA_VISIBLE_DEVICES"] = process.cuda_visible_devices
+
+        env_to_set.update(self.backend.get_process_environment(process))
+
+        if hasattr(self.backend, "get_mooncake_worker_env"):
+            local_hostname = get_hostname_ip(process.node, self.runtime.network_interface)
+            env_to_set.update(self.backend.get_mooncake_worker_env(self.runtime.infra_node_ip, local_hostname))
+
+        self._apply_kvbm_endpoint_env(env_to_set, endpoint_processes)
+
+        bash_preamble = self._build_worker_preamble()
+        fp_cmd = generate_capture_script(f"/logs/fingerprint_{mode}_w{index}.json")
+        fp_cmd = f"( {fp_cmd} )"
+        bash_preamble = f"{bash_preamble} && {fp_cmd}" if bash_preamble else fp_cmd
+
+        return {
+            "name": f"{mode}_{index}_{process.node}",
+            "node": process.node,
+            "mode": mode,
+            "index": index,
+            "command": cmd,
+            "env": env_to_set,
+            "log_file": worker_log,
+            "bash_preamble": bash_preamble,
+            "nsys_prefix": nsys_prefix,
+        }
+
     def start_worker(self, process: "Process", endpoint_processes: list["Process"]) -> ManagedProcess:
         """Start a single worker process (one srun per node, used by SGLang)."""
         mode = process.endpoint_mode

@@ -11,6 +11,9 @@ from unittest.mock import patch
 import yaml
 
 from srtctl.cli.submit import show_config_details
+from srtctl.cli.submit import submit_single
+from srtctl.cli.do_sweep import SweepOrchestrator
+from srtctl.core.runtime import RuntimeContext
 from srtctl.core.schema import SrtConfig
 
 # Minimal valid config that all tests build on
@@ -226,6 +229,64 @@ class TestDryRunSrunOptions:
         show_config_details(config)
         output = capsys.readouterr().out
         assert "srun options" not in output
+
+
+class TestDryRunRuntimePlan:
+    """Test submit-side rendering of resolved runtime commands and env vars."""
+
+    def test_runtime_plan_shows_worker_command_and_mooncake_env(self, tmp_path, capsys):
+        data = {
+            **BASE_CONFIG,
+            "backend": {
+                "type": "sglang",
+                "mooncake_kv_store": {
+                    "env": {
+                        "MOONCAKE_PROTOCOL": "rdma",
+                        "MOONCAKE_GLOBAL_SEGMENT_SIZE": "0",
+                    },
+                },
+                "sglang_config": {
+                    "prefill": {
+                        "disaggregation-transfer-backend": "mooncake",
+                        "enable-hierarchical-cache": True,
+                        "hicache-storage-backend": "mooncake",
+                    },
+                    "decode": {
+                        "disaggregation-transfer-backend": "mooncake",
+                        "enable-hierarchical-cache": True,
+                        "hicache-storage-backend": "mooncake",
+                    },
+                },
+            },
+            "frontend": {
+                "args": {
+                    "shared-cache-type": "hicache",
+                },
+            },
+        }
+        config_path = tmp_path / "runtime-plan.yaml"
+        config_path.write_text(yaml.dump(data))
+        config = SrtConfig.from_yaml(config_path)
+        plan = SweepOrchestrator(config=config, runtime=RuntimeContext.for_dry_run(config)).render_runtime_plan()
+
+        assert "command:\n  python3\n" in plan
+        assert "\n  --enable-hierarchical-cache\n" in plan
+
+        submit_single(
+            config_path=config_path,
+            dry_run=True,
+            runtime_plan=True,
+            enforce_preflight=False,
+        )
+
+        output = capsys.readouterr().out
+        assert "Resolved Runtime Plan" in output
+        assert "command:" in output
+        assert "--enable-hierarchical-cache" in output
+        assert "--hicache-storage-backend mooncake" in output
+        assert "MOONCAKE_MASTER=dryrun-node-0:8700" in output
+        assert "MOONCAKE_GLOBAL_SEGMENT_SIZE=0" in output
+        assert "frontend_args: --shared-cache-type hicache" in output
 
 
 class TestDryRunExecutionExtensions:

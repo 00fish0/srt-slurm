@@ -544,6 +544,7 @@ def submit_with_orchestrator(
     config_path: Path,
     config: SrtConfig | None = None,
     dry_run: bool = False,
+    runtime_plan: bool = False,
     tags: list[str] | None = None,
     setup_script: str | None = None,
     output_dir: Path | None = None,
@@ -559,6 +560,7 @@ def submit_with_orchestrator(
         config_path: Path to the resolved YAML config passed to do_sweep.
         config: Pre-loaded SrtConfig (or None to load from path)
         dry_run: If True, print script but don't submit
+        runtime_plan: If True during dry-run, render resolved worker commands/envs
         tags: Optional tags for the run
         setup_script: Optional custom setup script name (overrides config)
         output_dir: Custom output directory (CLI flag, highest priority)
@@ -616,6 +618,16 @@ def submit_with_orchestrator(
         console.print(Panel(syntax, title="Generated sbatch Script", border_style="cyan"))
         console.print()
         show_config_details(config)
+
+        if runtime_plan:
+            from srtctl.cli.do_sweep import SweepOrchestrator
+            from srtctl.core.runtime import RuntimeContext
+
+            runtime = RuntimeContext.for_dry_run(config)
+            orchestrator = SweepOrchestrator(config=config, runtime=runtime)
+            plan = orchestrator.render_runtime_plan()
+            console.print()
+            console.print(Panel(plan, title="Resolved Runtime Plan", border_style="magenta"))
 
         # Show running summary + identity in dry-run too
         _print_running_summary(config, console)
@@ -764,6 +776,7 @@ def submit_single(
     config_path: Path | None = None,
     config: SrtConfig | None = None,
     dry_run: bool = False,
+    runtime_plan: bool = False,
     setup_script: str | None = None,
     tags: list[str] | None = None,
     output_dir: Path | None = None,
@@ -780,6 +793,7 @@ def submit_single(
         config_path: Path to YAML config file
         config: Pre-loaded SrtConfig (or None if loading from path)
         dry_run: If True, don't submit to SLURM
+        runtime_plan: If True during dry-run, render resolved worker commands/envs
         setup_script: Optional custom setup script name
         tags: Optional list of tags
         output_dir: Custom output directory (CLI flag, highest priority)
@@ -814,6 +828,7 @@ def submit_single(
         config_path=config_path or Path("./config.yaml"),
         config=config,
         dry_run=dry_run,
+        runtime_plan=runtime_plan,
         tags=tags,
         setup_script=setup_script,
         output_dir=output_dir,
@@ -1348,6 +1363,11 @@ def main():
 
     dry_run_parser = subparsers.add_parser("dry-run", help="Validate without submitting")
     add_common_args(dry_run_parser)
+    dry_run_parser.add_argument(
+        "--runtime-plan",
+        action="store_true",
+        help="Also render resolved worker/frontend commands and environment variables",
+    )
 
     preflight_parser = subparsers.add_parser(
         "preflight",
@@ -1486,6 +1506,7 @@ def main():
     config_path, selector = parse_config_arg(args.config)
 
     is_dry_run = args.command == "dry-run"
+    runtime_plan = bool(getattr(args, "runtime_plan", False))
     tags = [t.strip() for t in (getattr(args, "tags", "") or "").split(",") if t.strip()] or None
 
     try:
@@ -1544,6 +1565,8 @@ def main():
 
             # Handle directory input
             if effective_config_path.is_dir():
+                if runtime_plan:
+                    raise ValueError("--runtime-plan currently supports a single resolved recipe, not directories")
                 if selector:
                     logger.warning(f"Selector ':{selector}' ignored for directory input")
                 submit_directory(
@@ -1556,6 +1579,11 @@ def main():
                     enforce_preflight=enforce_preflight,
                 )
             elif is_override_config(effective_config_path):
+                if runtime_plan:
+                    raise ValueError(
+                        "--runtime-plan currently supports a single resolved recipe; "
+                        "use resolve-override first, then dry-run the resolved YAML"
+                    )
                 submit_override(
                     effective_config_path,
                     selector=selector,
@@ -1570,6 +1598,8 @@ def main():
                     logger.warning(f"Selector ':{selector}' ignored — config is not an override file")
                 is_sweep = args.sweep or is_sweep_config(effective_config_path)
                 if is_sweep:
+                    if runtime_plan:
+                        raise ValueError("--runtime-plan currently supports a single resolved recipe, not sweeps")
                     submit_sweep(
                         effective_config_path,
                         dry_run=is_dry_run,
@@ -1582,6 +1612,7 @@ def main():
                     submit_single(
                         config_path=effective_config_path,
                         dry_run=is_dry_run,
+                        runtime_plan=runtime_plan,
                         setup_script=setup_script,
                         tags=tags,
                         output_dir=output_dir,

@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -282,6 +283,134 @@ class SweepOrchestrator(
         logger.info("mooncake_master is ready")
 
         return managed
+
+    def render_runtime_plan(self) -> str:
+        """Render the resolved runtime plan without launching any processes."""
+        from srtctl.frontends import get_frontend
+
+        lines: list[str] = []
+
+        def add_section(title: str) -> None:
+            if lines:
+                lines.append("")
+            lines.append(f"== {title} ==")
+
+        def add_env(env: dict[str, str], indent: str = "  ") -> None:
+            if not env:
+                lines.append(f"{indent}<none>")
+                return
+            for key, value in sorted(env.items()):
+                lines.append(f"{indent}{key}={value}")
+
+        def add_command(command: list[str], indent: str = "  ") -> None:
+            lines.append("command:")
+            if not command:
+                lines.append(f"{indent}<empty>")
+                return
+
+            index = 0
+            while index < len(command):
+                arg = command[index]
+                has_value = (
+                    arg.startswith("-")
+                    and "=" not in arg
+                    and index + 1 < len(command)
+                    and not command[index + 1].startswith("-")
+                )
+                if has_value:
+                    lines.append(f"{indent}{shlex.join([arg, command[index + 1]])}")
+                    index += 2
+                else:
+                    lines.append(f"{indent}{shlex.quote(arg)}")
+                    index += 1
+
+        add_section("Runtime")
+        lines.append(f"config: {self.config.name}")
+        lines.append(f"job_id: {self.runtime.job_id}")
+        lines.append(f"head: {self.runtime.nodes.head} ({self.runtime.head_node_ip})")
+        lines.append(f"infra: {self.runtime.nodes.infra} ({self.runtime.infra_node_ip})")
+        lines.append(f"workers: {', '.join(self.runtime.nodes.worker)}")
+        if self.runtime.nodes.het:
+            lines.append(f"het_group_0_prefill: {', '.join(self.runtime.nodes.prefill_group)}")
+            lines.append(f"het_group_1_decode: {', '.join(self.runtime.nodes.decode_group)}")
+        lines.append(f"container: {self.runtime.container_image}")
+        lines.append(f"model_arg: {'hf:' if self.runtime.is_hf_model else ''}{self.runtime.model_path}")
+
+        add_section("Endpoint Allocation")
+        for endpoint in self.endpoints:
+            gpu_list = ",".join(str(g) for g in sorted(endpoint.gpu_indices))
+            lines.append(
+                f"{endpoint.mode}_{endpoint.index}: nodes={','.join(endpoint.nodes)} "
+                f"gpus=[{gpu_list}] het_group={endpoint.het_group}"
+            )
+
+        add_section("Process Allocation")
+        for process in self.backend_processes:
+            lines.append(
+                f"{process.endpoint_mode}_{process.endpoint_index} rank={process.node_rank} "
+                f"node={process.node} gpus={process.cuda_visible_devices} "
+                f"http={process.http_port} bootstrap={process.bootstrap_port} "
+                f"kv_events={process.kv_events_port} sys={process.sys_port} "
+                f"het_group={process.het_group}"
+            )
+
+        backend = self.config.backend
+        mooncake_cfg = getattr(backend, "mooncake_kv_store", None)
+        if isinstance(backend, (SGLangProtocol, VLLMProtocol)) and mooncake_cfg is not None:
+            add_section("Mooncake Master")
+            command = [
+                "mooncake_master",
+                f"--port={MOONCAKE_MASTER_PORT}",
+                "--enable_http_metadata_server=true",
+                f"--http_metadata_server_port={MOONCAKE_HTTP_METADATA_PORT}",
+                "--enable_metric_reporting=true",
+                f"--metrics_port={MOONCAKE_METRICS_PORT}",
+                "--eviction_high_watermark_ratio=0.95",
+            ]
+            lines.append(f"node: {self.runtime.nodes.infra}")
+            lines.append(f"container: {mooncake_cfg.container or self.runtime.container_image}")
+            add_command(command)
+            if isinstance(backend, VLLMProtocol):
+                lines.append("vllm_mooncake_store_config:")
+                store_cfg = backend.build_mooncake_store_config(self.runtime.infra_node_ip)
+                for line in json.dumps(store_cfg, indent=2).splitlines():
+                    lines.append(f"  {line}")
+
+        add_section("Worker Launches")
+        srun_config = self.backend.get_srun_config()
+        grouped: dict[tuple[str, int], list[Process]] = {}
+        for process in self.backend_processes:
+            grouped.setdefault((process.endpoint_mode, process.endpoint_index), []).append(process)
+
+        if srun_config.launch_per_endpoint:
+            lines.append("launch_per_endpoint=true; per-endpoint dry-run expansion is not implemented yet.")
+        else:
+            for _endpoint_key, endpoint_processes in grouped.items():
+                endpoint_processes = sorted(endpoint_processes, key=lambda p: p.node_rank)
+                for process in endpoint_processes:
+                    launch = self.build_worker_launch_spec(process, endpoint_processes)
+                    lines.append("")
+                    lines.append(f"[{launch['name']}]")
+                    lines.append(f"node: {launch['node']}")
+                    lines.append(f"log: {launch['log_file']}")
+                    add_command(launch["command"])
+                    lines.append("env:")
+                    add_env(launch["env"])
+
+        add_section("Frontend")
+        topology = self._compute_frontend_topology()
+        frontend_impl = get_frontend(self.config.frontend.type)
+        lines.append(f"type: {self.config.frontend.type}")
+        lines.append(f"public_port: {topology.public_port}")
+        lines.append(f"frontend_nodes: {', '.join(topology.frontend_nodes)}")
+        lines.append(f"nginx_node: {topology.nginx_node or '<none>'}")
+        frontend_args = frontend_impl.get_frontend_args_list(self.config.frontend.args)
+        lines.append(f"frontend_args: {shlex.join(frontend_args) if frontend_args else '<none>'}")
+        if self.config.frontend.env:
+            lines.append("frontend_env:")
+            add_env(self.config.frontend.env)
+
+        return "\n".join(lines)
 
     def _print_connection_info(self) -> None:
         """Print srun commands for connecting to nodes."""
@@ -717,6 +846,11 @@ def main():
 
     parser = argparse.ArgumentParser(description="Run benchmark sweep")
     parser.add_argument("config", type=str, help="Path to YAML configuration file")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Render the resolved runtime plan without launching srun processes",
+    )
     args = parser.parse_args()
 
     setup_logging()
@@ -737,14 +871,19 @@ def main():
 
         job_id = get_slurm_job_id()
         if not job_id:
-            logger.error("Not running in SLURM (SLURM_JOB_ID not set)")
-            sys.exit(1)
+            if not args.dry_run:
+                logger.error("Not running in SLURM (SLURM_JOB_ID not set)")
+                sys.exit(1)
+            runtime = RuntimeContext.for_dry_run(config)
+        else:
+            runtime = RuntimeContext.from_config(config, job_id)
 
-        # Type narrowing: job_id is str after the check above
-        assert job_id is not None
-        runtime = RuntimeContext.from_config(config, job_id)
         orchestrator = SweepOrchestrator(config=config, runtime=runtime)
-        exit_code = orchestrator.run()
+        if args.dry_run:
+            print(orchestrator.render_runtime_plan())
+            exit_code = 0
+        else:
+            exit_code = orchestrator.run()
 
         sys.exit(exit_code)
 

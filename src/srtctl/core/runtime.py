@@ -370,6 +370,121 @@ class RuntimeContext:
             is_hf_model=is_hf_model,
         )
 
+    @classmethod
+    def for_dry_run(cls, config: "SrtConfig", job_id: str = "dry-run") -> "RuntimeContext":
+        """Create a synthetic runtime without requiring a SLURM allocation.
+
+        This is intentionally close to ``from_config`` but avoids filesystem
+        validation and node/IP discovery. It is used by submit-side dry-runs to
+        render the exact worker commands and environment variables that the
+        orchestrator will construct at runtime.
+        """
+        het_components = config.resources.het_components(
+            infra_dedicated=config.infra.etcd_nats_dedicated_node,
+            cluster_default=get_srtslurm_setting("use_het_jobs", False),
+        )
+        if het_components is not None:
+            group0 = [f"dryrun-p{i}" for i in range(het_components[0].nodes)]
+            group1 = [f"dryrun-d{i}" for i in range(het_components[1].nodes)]
+            if config.infra.etcd_nats_dedicated_node:
+                infra = group0[0]
+                head = group0[1]
+                prefill_group = tuple(group0[1:])
+            else:
+                infra = group0[0]
+                head = group0[0]
+                prefill_group = tuple(group0)
+            decode_group = tuple(group1)
+            nodes = Nodes(
+                head=head,
+                bench=head,
+                infra=infra,
+                worker=prefill_group + decode_group,
+                het=True,
+                prefill_group=prefill_group,
+                decode_group=decode_group,
+            )
+        else:
+            total_nodes = config.resources.total_nodes + (1 if config.infra.etcd_nats_dedicated_node else 0)
+            synthetic_nodes = [f"dryrun-node-{i}" for i in range(total_nodes)]
+            if config.infra.etcd_nats_dedicated_node:
+                if len(synthetic_nodes) < 2:
+                    synthetic_nodes.append("dryrun-node-1")
+                infra = synthetic_nodes[0]
+                head = synthetic_nodes[1]
+                worker = tuple(synthetic_nodes[1:])
+            else:
+                infra = synthetic_nodes[0]
+                head = synthetic_nodes[0]
+                worker = tuple(synthetic_nodes)
+            nodes = Nodes(head=head, bench=head, infra=infra, worker=worker)
+
+        run_name = f"{config.name}_{job_id}"
+        log_dir = Path("/tmp/srtctl-dry-run") / job_id / "logs"
+
+        model_path_str = os.path.expandvars(config.model.path)
+        is_hf_model = model_path_str.startswith("hf:")
+        model_path = Path(model_path_str[3:] if is_hf_model else model_path_str)
+        container_image = Path(os.path.expandvars(config.model.container))
+
+        container_mounts: dict[Path, Path] = {log_dir: Path("/logs")}
+        if not is_hf_model:
+            container_mounts[model_path.expanduser().resolve()] = Path("/model")
+
+        cluster_mounts = get_srtslurm_setting("default_mounts")
+        if cluster_mounts:
+            for host_path, container_path in cluster_mounts.items():
+                expanded_host = os.path.expandvars(host_path)
+                container_mounts[Path(expanded_host).expanduser().resolve()] = Path(container_path)
+
+        if config.extra_mount:
+            for mount_spec in config.extra_mount:
+                host_path, container_path = mount_spec.split(":", 1)
+                expanded_host = os.path.expandvars(host_path)
+                container_mounts[Path(expanded_host).expanduser().resolve()] = Path(container_path)
+
+        environment = config.dynamo.get_wheel_environment()
+        environment.update(config.environment)
+
+        temp_context = cls(
+            job_id=job_id,
+            run_name=run_name,
+            nodes=nodes,
+            head_node_ip=nodes.head,
+            infra_node_ip=nodes.infra,
+            log_dir=log_dir,
+            model_path=model_path,
+            container_image=container_image,
+            gpus_per_node=config.resources.gpus_per_node,
+            network_interface=get_srtslurm_setting("network_interface", "eth0"),
+            container_mounts={},
+            srun_options=dict(config.srun_options),
+            environment=environment,
+            is_hf_model=is_hf_model,
+        )
+
+        for host_template, container_template in config.container_mounts.items():
+            host_path = host_template.get_path(temp_context, ensure_exists=False)
+            container_path = container_template.get_path(temp_context, make_absolute=False, ensure_exists=False)
+            container_mounts[host_path] = container_path
+
+        return cls(
+            job_id=job_id,
+            run_name=run_name,
+            nodes=nodes,
+            head_node_ip=nodes.head,
+            infra_node_ip=nodes.infra,
+            log_dir=log_dir,
+            model_path=model_path,
+            container_image=container_image,
+            gpus_per_node=config.resources.gpus_per_node,
+            network_interface=get_srtslurm_setting("network_interface", "eth0"),
+            container_mounts=container_mounts,
+            srun_options=dict(config.srun_options),
+            environment=environment,
+            is_hf_model=is_hf_model,
+        )
+
     def format_string(self, template: str, **extra_kwargs) -> str:
         """Format a template string with runtime values.
 
